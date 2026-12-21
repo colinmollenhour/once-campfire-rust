@@ -4,12 +4,25 @@ import { pageIsTurboPreview } from "helpers/turbo_helpers"
 import { onNextEventLoopTick } from "helpers/timing_helpers"
 import { getCookie, setCookie } from "lib/cookie"
 
-// Turbo keeps the module alive between room visits. Share one pending or
-// successful check, scoped to this account and this exact browser subscription.
+// Turbo keeps the module alive between room visits. Share a check that's still
+// running, scoped to this account and this exact browser subscription; once it
+// has answered, the next visit asks again (the device may have been removed).
 let confirmation
 // An endpoint the server said it doesn't have. Subscribing again must replace
 // it: the push service may already have told the server it's gone.
 let staleEndpoint
+
+// How long to wait for a newly registered service worker to activate. The
+// `ready` promise never rejects, so a worker that fails to install would leave
+// the bell busy for good.
+const ACTIVATION_TIMEOUT = 10_000
+// Saves hold the lock sign-out waits for, so they give up rather than hang.
+const SAVE_TIMEOUT = 15_000
+// The longest anyone holds the lock. Past it the next in line (sign-out, say)
+// goes ahead, and the holder saves nothing more.
+const HOLD_LIMIT = 20_000
+const LOCK = "campfire-push-subscription"
+const TIMED_OUT = Symbol("timed out")
 
 export default class extends Controller {
   static values = { subscriptionsUrl: String }
@@ -18,53 +31,71 @@ export default class extends Controller {
 
   #busy = false
   #isReady = false
+  #bell
 
   connect() {
     if (pageIsTurboPreview()) return
 
-    if (this.hasBellTarget) this.#pulseBellButton()
+    if (this.hasBellTarget) {
+      this.#bell = this.bellTarget.cloneNode(true)
+      this.#pulseBellButton()
+    }
     document.addEventListener("visibilitychange", this.#checkWhenVisible)
+    document.addEventListener("turbo:before-cache", this.#restoreBellBeforeCache)
     this.#check()
   }
 
   disconnect() {
     document.removeEventListener("visibilitychange", this.#checkWhenVisible)
+    document.removeEventListener("turbo:before-cache", this.#restoreBellBeforeCache)
   }
 
-  // An installed app is often resumed rather than reloaded, and the push
-  // service may have rotated its endpoint while it was in the background.
+  // A page Turbo restores from its cache gets a new controller, which needs the
+  // bell in the frame to put it back later; the room's settings load again.
+  #restoreBellBeforeCache = () => this.#restoreBell()
+
+  // An installed app is often resumed rather than reloaded. Meanwhile the push
+  // service may have rotated its endpoint, or the server let it go.
   #checkWhenVisible = () => {
     if (document.visibilityState === "visible" && !this.#busy) this.#check()
   }
 
-  async #check() {
+  async #check({ again = true } = {}) {
     if (!this.#allowed || Notification.permission !== "granted") return this.#showBellAlert()
 
     try {
+      // As it was before asking the server: another tab may change it, or sign out.
+      const remembered = this.#confirmedEndpoint
       const registration = await this.#serviceWorkerRegistration
       const subscription = await registration?.pushManager?.getSubscription()
       if (!subscription) {
         // Permission still stands, but the browser dropped the subscription the
-        // server had confirmed for this account here: replace it.
-        if (this.#confirmedEndpoint) return await this.#resync(() => this.#subscribe())
+        // server confirmed here. The server takes a new one only in place of
+        // that one, so a device the user removed stays removed.
+        if (remembered) return await this.#resync(remembered, { again })
         return this.#showBellAlert()
       }
       if (!this.#usesCurrentKey(subscription)) return this.#retry()
 
       const account = this.#account
       const body = this.#extractJsonPayloadAsString(subscription)
-      if (confirmation?.account !== account || confirmation?.body !== body) {
-        const check = { account, body, result: this.#verify(body) }
-        confirmation = check
-        check.result.then(confirmed => {
+      if (confirmation?.account !== account || confirmation?.body !== body || confirmation.settled) {
+        const check = { account, body, settled: false }
+        check.result = this.#verify(body).then(confirmed => {
+          check.settled = true
           if (!confirmed && confirmation === check) confirmation = undefined
+          return confirmed
         })
+        confirmation = check
       }
       const check = confirmation
       const confirmed = await check.result
       if (this.#busy || !this.element.isConnected) return
+      // Signed out (in any tab, even meanwhile): only a tap sets this browser up again.
+      if (signedOut(this.#account)) return this.#showBellAlert()
       if (confirmed && confirmation === check) {
-        this.#confirmedEndpoint = subscription.endpoint
+        // Unless signing out (or another tab) changed it meanwhile.
+        if (this.#confirmedEndpoint === remembered) this.#confirmedEndpoint = subscription.endpoint
         this.#ready()
       } else if (confirmed === null && !confirmation) {
         this.#retry()
@@ -72,8 +103,8 @@ export default class extends Controller {
         // A different endpoint from the one the server confirmed means the push
         // service rotated it. The same one means the server let it go (the user
         // removed this device, or it expired), and only a tap brings it back.
-        const saved = this.#confirmedEndpoint
-        if (saved && saved !== subscription.endpoint) return await this.#resync(() => subscription)
+        if (remembered && remembered !== subscription.endpoint) return await this.#resync(remembered, { again })
+        if (this.#confirmedEndpoint === remembered) this.#forgetConfirmedEndpoint()
         staleEndpoint = subscription.endpoint
         this.#retry()
       }
@@ -82,17 +113,33 @@ export default class extends Controller {
     }
   }
 
-  async #resync(subscriptionFor) {
+  // Swaps the browser's subscription in for `replacing`, taking turns with
+  // other tabs and with signing out, and looking again once it has the lock.
+  async #resync(replacing, { again }) {
     if (this.#busy) return
     this.#busy = true
+    let outcome
     try {
-      if (await this.#save(await subscriptionFor())) this.#ready()
-      else this.#retry()
+      outcome = await exclusively(async (lease) => {
+        const remembered = this.#confirmedEndpoint
+        // Forgotten meanwhile: signed out, so nothing may be subscribed again.
+        if (!remembered) return "forgotten"
+        const registration = await this.#serviceWorkerRegistration
+        const current = await registration?.pushManager?.getSubscription()
+        if (current && current.endpoint === remembered) return "saved" // by another tab
+        if (remembered !== replacing) return "changed"
+        return await this.#save(current ?? await this.#subscribe(), { replacing, lease }) ? "saved" : "refused"
+      })
     } catch {
-      this.#retry()
+      outcome = "refused"
     } finally {
       this.#busy = false
     }
+    if (!this.element.isConnected) return
+    if (outcome === "saved") this.#ready()
+    else if (outcome === "forgotten") this.#showBellAlert()
+    else if (outcome === "changed" && again) await this.#check({ again: false })
+    else this.#retry()
   }
 
   // Whether the server has this subscription, or null when it couldn't say.
@@ -115,7 +162,15 @@ export default class extends Controller {
         return this.#revealNotAllowedNotice()
       }
 
-      if (await this.#save(await this.#subscribe())) this.#ready()
+      const saved = await exclusively(async (lease) => {
+        // A sign-out under way in another tab (one that began after this page
+        // loaded) is ending this session: subscribe nothing for it.
+        if (signingOutSince(this.#account, performance.timeOrigin)) return false
+        const saved = await this.#save(await this.#subscribe(), { lease })
+        if (saved) resumeAfterSignOut(this.#account)
+        return saved
+      })
+      if (saved === true) this.#ready()
       else this.#retry()
     } catch {
       this.#retry()
@@ -127,10 +182,8 @@ export default class extends Controller {
 
   async #subscribe() {
     let registration = await this.#serviceWorkerRegistration
-    if (!registration) {
-      await this.#registerServiceWorker()
-      registration = await navigator.serviceWorker.ready
-    }
+    if (!registration) await this.#registerServiceWorker()
+    if (!registration?.active) registration = await activated()
     const manager = registration.pushManager
     const key = this.#vapidPublicKey
     if (!key.length) return null
@@ -142,13 +195,27 @@ export default class extends Controller {
     return manager.subscribe({ userVisibleOnly: true, applicationServerKey: key })
   }
 
-  async #save(subscription) {
-    if (!subscription) return false
+  // A `replacing` save fails (409) unless the server still has that endpoint
+  // for this user and the new one isn't another user's; then only a tap brings
+  // the device back, and it subscribes afresh.
+  async #save(subscription, { replacing, lease = FREE } = {}) {
+    if (!subscription || !lease.held) return false
     const body = this.#extractJsonPayloadAsString(subscription)
-    const response = await post(this.subscriptionsUrlValue, { body, responseKind: "turbo-stream" })
-    if (!response.ok || response.redirected) return false
+    const payload = replacing ? JSON.stringify({ ...JSON.parse(body), replacing }) : body
+    const signal = anySignal([ timeoutSignal(SAVE_TIMEOUT), lease.signal ])
+    const response = await post(this.subscriptionsUrlValue, { body: payload, responseKind: "turbo-stream", signal })
+    // The lock moved on meanwhile (to a sign-out, say): leave everything as it is now.
+    if (!lease.held) return false
+    if (!response.ok || response.redirected) {
+      if (response.statusCode === 409) {
+        staleEndpoint = subscription.endpoint
+        // Another tab may already have remembered a newer endpoint.
+        if (this.#confirmedEndpoint === replacing) this.#forgetConfirmedEndpoint()
+      }
+      return false
+    }
 
-    confirmation = { account: this.#account, body, result: Promise.resolve(true) }
+    confirmation = { account: this.#account, body, settled: true, result: Promise.resolve(true) }
     this.#confirmedEndpoint = subscription.endpoint
     if (staleEndpoint === subscription.endpoint) staleEndpoint = undefined
     return true
@@ -159,19 +226,20 @@ export default class extends Controller {
   }
 
   // The endpoint the server last confirmed for this account in this browser.
-  // Signing out clears it (sessions_controller.js), so nothing comes back on its own.
+  // Signing out clears it (sessions_controller.js).
   get #confirmedEndpoint() {
-    try {
-      return localStorage.getItem(confirmedEndpointKey(this.#account))
-    } catch {
-      return null
-    }
+    return rememberedEndpoint(this.#account)
   }
 
   set #confirmedEndpoint(endpoint) {
+    const account = this.#account
     try {
-      localStorage.setItem(confirmedEndpointKey(this.#account), endpoint)
+      if (account) localStorage.setItem(confirmedEndpointKey(account), endpoint)
     } catch {}
+  }
+
+  #forgetConfirmedEndpoint() {
+    forgetConfirmedEndpoint(this.#account)
   }
 
   #usesCurrentKey(subscription) {
@@ -191,10 +259,10 @@ export default class extends Controller {
     })
   }
 
+  // The bell's alert, plus a label saying this device needs to reconnect.
   #retry() {
-    this.#isReady = false
-    if (!this.hasBellTarget) return
     this.#showBellAlert()
+    if (!this.hasBellTarget) return
     this.bellTarget.title = "Reconnect notifications on this device"
     this.bellTarget.setAttribute("aria-label", this.bellTarget.title)
   }
@@ -224,7 +292,20 @@ export default class extends Controller {
     }
   }
 
+  // Once ready, the room's notification settings replace the bell. If push
+  // stops working after that, put the bell back so it can be tapped again.
+  #restoreBell() {
+    if (this.hasBellTarget || !this.#bell) return
+    const frame = this.element.querySelector("turbo-frame")
+    if (!frame) return
+    frame.removeAttribute("src")
+    frame.removeAttribute("complete")
+    frame.replaceChildren(this.#bell.cloneNode(true))
+  }
+
   #showBellAlert() {
+    this.#isReady = false
+    this.#restoreBell()
     if (!this.hasBellTarget) return
     this.bellTarget.querySelectorAll("img").forEach((img, i) => img.hidden = i === 0)
   }
@@ -290,6 +371,111 @@ export default class extends Controller {
   }
 }
 
-export function confirmedEndpointKey(account) {
+// Subscribing and signing out take turns across tabs and the service worker,
+// so a sign-out never misses a subscription being saved. `work` gets a lease:
+// once it has held the lock for HOLD_LIMIT, the lease ends (`held` turns false
+// and `signal` aborts its requests), the lock passes on, and `exclusively`
+// answers TIMED_OUT. Signing out holds it `unbounded`, until the server answers.
+export function exclusively(work, { unbounded = false } = {}) {
+  if (!navigator.locks?.request) return work(FREE)
+  return navigator.locks.request(LOCK, () => {
+    if (unbounded) return work(FREE)
+    const controller = new AbortController()
+    const lease = { get held() { return !controller.signal.aborted }, signal: controller.signal }
+    let timer
+    const limit = new Promise((resolve) => { timer = setTimeout(() => { controller.abort(); resolve(TIMED_OUT) }, HOLD_LIMIT) })
+    return Promise.race([ work(lease), limit ]).finally(() => clearTimeout(timer))
+  })
+}
+
+const FREE = { held: true, signal: undefined }
+
+// Set by signing out ("pending:<time>" until the server has answered, then
+// "done"), cleared by the next tap that saves a subscription: until then
+// nothing is remembered, swapped or shown as ready on its own.
+function signingOutKey(account) {
+  return `push-subscription-signed-out:${account}`
+}
+
+// Longer than a sign-out holds the lock: a pending mark older than this was
+// left by a tab that closed mid-way.
+const PENDING_SIGN_OUT = 60_000
+
+function signOutMark(account) {
+  try {
+    return account ? localStorage.getItem(signingOutKey(account)) : null
+  } catch {
+    return null
+  }
+}
+
+function signedOut(account) {
+  return signOutMark(account) !== null
+}
+
+// Whether a sign-out that began after `since` (a time) is still under way.
+function signingOutSince(account, since) {
+  const [ state, at ] = (signOutMark(account) ?? "").split(":")
+  return state === "pending" && Number(at) >= since && Date.now() - Number(at) < PENDING_SIGN_OUT
+}
+
+// Marks a sign-out pending (answering the mark), or done; `replacing` makes
+// done only a mark still the given one, so a slow answer to an earlier attempt
+// doesn't end a newer one.
+export function markSignedOut(account, { pending = false, replacing } = {}) {
+  if (!account) return
+  const mark = pending ? `pending:${Date.now()}` : "done"
+  if (replacing !== undefined && signOutMark(account) !== replacing) return
+  try {
+    localStorage.setItem(signingOutKey(account), mark)
+  } catch {}
+  return mark
+}
+
+function resumeAfterSignOut(account) {
+  try {
+    if (account) localStorage.removeItem(signingOutKey(account))
+  } catch {}
+}
+
+// AbortSignal.any, where the browser lacks it (Safari before 17.4, Firefox
+// before 124) too.
+function anySignal(signals) {
+  const present = signals.filter(Boolean)
+  if (present.length < 2) return present[0]
+  if (AbortSignal.any) return AbortSignal.any(present)
+  const controller = new AbortController()
+  for (const signal of present) {
+    if (signal.aborted) controller.abort(signal.reason)
+    else signal.addEventListener("abort", () => controller.abort(signal.reason), { once: true })
+  }
+  return controller.signal
+}
+
+function timeoutSignal(milliseconds) {
+  return AbortSignal.timeout?.(milliseconds)
+}
+
+function activated() {
+  let timer
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("service worker didn't activate")), ACTIVATION_TIMEOUT) })
+  return Promise.race([ navigator.serviceWorker.ready, timeout ]).finally(() => clearTimeout(timer))
+}
+
+function confirmedEndpointKey(account) {
   return `push-subscription-confirmed:${account}`
+}
+
+export function rememberedEndpoint(account) {
+  try {
+    return account ? localStorage.getItem(confirmedEndpointKey(account)) : null
+  } catch {
+    return null
+  }
+}
+
+export function forgetConfirmedEndpoint(account) {
+  try {
+    if (account) localStorage.removeItem(confirmedEndpointKey(account))
+  } catch {}
 }
