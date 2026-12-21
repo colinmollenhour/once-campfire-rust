@@ -121,6 +121,8 @@ behavior changes and compatibility limits are listed below.
   Debug logs show how many subscriptions were eligible and the provider's HTTP status for each
   accepted push. A warning flags sends skipped during endpoint validation or name resolution.
   Acceptance does not confirm display on the device.
+- **Sessions:** a session starts, and is accepted on requests, uploads and Cable connections,
+  only while its user is active.
 - **Cookies:** sessions are written only on change and deleted when empty; `last_room` only on
   change. `session_token` is re-signed on the hourly activity refresh, retaining its rolling
   20-year expiry. Other authenticated reads avoid the database writer.
