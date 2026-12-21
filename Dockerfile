@@ -41,11 +41,34 @@ FROM docker.io/library/rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS media-base
 RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources && \
     apt-get update -qq && \
     apt-get install --no-install-recommends -y \
-      dpkg-dev meson ninja-build nasm \
+      curl dpkg-dev meson ninja-build nasm \
       libglib2.0-dev libexpat1-dev zlib1g-dev libjpeg62-turbo-dev libspng-dev libpng-dev \
       libwebp-dev libtiff-dev libheif-dev libexif-dev liblcms2-dev libcgif-dev libimagequant-dev \
       libhwy-dev libdav1d-dev libbz2-dev liblzma-dev
 WORKDIR /usr/src
+
+
+# A point release can remove a pinned source from the live mirrors. Debian
+# Snapshot uses the file IDs from Checksums-Sha1 for addressing. The pinned
+# SHA-256 authenticates the .dsc, which supplies every archive's SHA-256.
+COPY --chmod=755 <<'EOF' /usr/local/bin/unpack-debian-source
+#!/bin/sh
+set -eu
+package=$1
+version=$2
+dsc="${package}_${version#*:}.dsc"
+fetch() { curl -fsSL --retry 4 -o "$2" "https://snapshot.debian.org/file/$1"; }
+if ! apt-get source -qq --download-only "$package=$version"; then
+    fetch "$4" "$dsc"
+fi
+echo "$3  $dsc" | sha256sum -c -
+awk '/^Checksums-Sha1:/ {emit=1;next} /^[^ ]/ {emit=0} emit {print $1, $3}' "$dsc" |
+    while read -r id file; do
+        test -s "$file" || fetch "$id" "$file"
+    done
+awk '/^Checksums-Sha256:/ {emit=1;next} /^[^ ]/ {emit=0} emit {print $1 "  " $3}' "$dsc" | sha256sum -c -
+dpkg-source -x "$dsc"
+EOF
 
 
 # libvips with only the loaders and savers above, built into the library (no modules), with
@@ -53,8 +76,7 @@ WORKDIR /usr/src
 FROM media-base AS vips
 ARG LIBVIPS_VERSION
 ARG LIBVIPS_DSC_SHA256
-RUN apt-get source -qq vips=${LIBVIPS_VERSION} && \
-    echo "${LIBVIPS_DSC_SHA256}  vips_${LIBVIPS_VERSION}.dsc" | sha256sum -c - && \
+RUN unpack-debian-source vips "${LIBVIPS_VERSION}" "${LIBVIPS_DSC_SHA256}" a533cf9b21ade9acca6797f786ef0a06512aa9bd && \
     cd vips-${LIBVIPS_VERSION%-*} && \
     eval "$(DEB_BUILD_MAINT_OPTIONS=hardening=+all dpkg-buildflags --export=sh)" && \
     meson setup build --buildtype=plain --wrap-mode=nodownload --prefix=/opt/vips --libdir=lib \
@@ -71,9 +93,8 @@ RUN apt-get source -qq vips=${LIBVIPS_VERSION} && \
 FROM media-base AS ffmpeg
 ARG FFMPEG_VERSION
 ARG FFMPEG_DSC_SHA256
-RUN apt-get source -qq ffmpeg=${FFMPEG_VERSION} && \
+RUN unpack-debian-source ffmpeg "${FFMPEG_VERSION}" "${FFMPEG_DSC_SHA256}" 982a2187b4281feed70fcb78f7d16ab38b337b3f && \
     upstream=${FFMPEG_VERSION#*:} && upstream=${upstream%-*} && revision=${FFMPEG_VERSION##*-} && \
-    echo "${FFMPEG_DSC_SHA256}  ffmpeg_${FFMPEG_VERSION#*:}.dsc" | sha256sum -c - && \
     cd ffmpeg-${upstream} && \
     ./configure --prefix=/opt/ffmpeg --extra-version="${revision}" --toolchain=hardened \
       --enable-shared --disable-static --disable-doc --disable-ffplay --disable-avdevice \
