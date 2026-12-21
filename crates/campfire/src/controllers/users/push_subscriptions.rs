@@ -34,6 +34,13 @@ pub async fn create(c: &mut Ctx) -> Result {
     let user_id = concerns::require_current_user(c)?.id;
     let params = push_subscription_params(c)?;
 
+    // The bell checks the browser's current subscription once per page load. Never
+    // silently re-enrol a device that the user removed from the server.
+    if c.param_str("verify") == Some("1") {
+        let registered = c.app().read(move |conn| registered_for_user(conn, user_id, &params)).await?;
+        return c.json(StatusCode::OK, &serde_json::json!({ "registered": registered }));
+    }
+
     let existing = {
         let params = params.clone();
         c.app().read(move |conn| find_by(conn, user_id, &params)).await?
@@ -95,6 +102,13 @@ fn push_subscription_params(c: &Ctx) -> Result<ParamMap> {
     Ok(c.params.require("push_subscription")?.permit(&permit_keys(&["endpoint", "p256dh_key", "auth_key"])))
 }
 
+fn registered_for_user(conn: &Connection, user_id: i64, params: &ParamMap) -> campfire_db::Result<bool> {
+    let (Some(endpoint), Some(key), Some(auth)) = (params.str("endpoint"), params.str("p256dh_key"), params.str("auth_key")) else {
+        return Ok(false);
+    };
+    Ok(PushSubscription::find_for_user_by_keys(conn, user_id, endpoint, key, auth)?.is_some())
+}
+
 /// `Current.user.push_subscriptions.find_by(push_subscription_params)`: only the given keys are
 /// conditions (none at all finds the user's first subscription); nil is `IS NULL`.
 fn find_by(conn: &Connection, user_id: i64, params: &ParamMap) -> campfire_db::Result<Option<PushSubscription>> {
@@ -135,4 +149,37 @@ async fn resolve_endpoint(subscription: &PushSubscription) -> HashMap<String, Op
         resolved.insert(host, ip);
     }
     resolved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use campfire_db::{Env, NewUser, User, run_write, schema};
+
+    #[test]
+    fn verify_matches_the_current_users_whole_subscription_without_registering_anything() {
+        let env = Env::default();
+        let mut conn = Connection::open_in_memory().unwrap();
+        schema::prepare(&mut conn, "test", &*env.clock).unwrap();
+        let endpoint = "https://fcm.googleapis.com/fcm/send/example";
+        let mut params = ParamMap::new();
+        params.insert("endpoint", endpoint.into());
+        params.insert("p256dh_key", "public".into());
+        params.insert("auth_key", "auth".into());
+        assert!(!registered_for_user(&conn, 1, &params).unwrap());
+        assert_eq!(PushSubscription::count(&conn).unwrap(), 0);
+
+        let saved = run_write(&conn, &env, |tx| {
+            let user = User::create(tx, NewUser { name: "Alice".into(), ..Default::default() })?;
+            let device = PushSubscription::new(user.id, Some(endpoint), Some("public"), Some("auth"), None);
+            PushSubscription::create(tx, &device, &|_| Some("142.250.185.206".into()))
+        })
+        .unwrap();
+        conn.pragma_update(None, "query_only", true).unwrap();
+        assert!(registered_for_user(&conn, saved.user_id, &params).unwrap());
+        assert!(!registered_for_user(&conn, saved.user_id + 1, &params).unwrap());
+        params.insert("auth_key", "changed".into());
+        assert!(!registered_for_user(&conn, saved.user_id, &params).unwrap());
+        assert!(!registered_for_user(&conn, saved.user_id, &ParamMap::new()).unwrap());
+    }
 }

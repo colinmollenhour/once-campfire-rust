@@ -147,7 +147,12 @@ impl Pool {
 impl Inner {
     async fn deliver(&self, notification: &Notification) {
         match notification.deliver(&self.net, &self.vapid).await {
-            Ok(_) => {}
+            // A provider accepting a request is not a device receipt. Never log the
+            // notification itself: it contains message text and subscription keys.
+            Ok(Some(status)) => tracing::debug!(subscription_id = notification.subscription.id, status, "Web Push accepted by provider"),
+            Ok(None) => {
+                tracing::warn!(subscription_id = notification.subscription.id, "Web Push skipped: endpoint validation or DNS failed")
+            }
             Err(error) if error.invalidates_subscription() => self.invalidate_subscription_later(notification.subscription.id),
             Err(error) => tracing::error!("Error in WebPush::Pool.deliver: {} {}", error.class_name(), error),
         }

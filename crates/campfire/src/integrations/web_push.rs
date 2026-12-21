@@ -230,6 +230,7 @@ pub fn push_message(
     now: Timestamp,
 ) -> campfire_db::Result<PushPayload> {
     let (payload, everything, mentions) = PushSubscription::pushes_for(conn, rich_text, message, now)?;
+    tracing::debug!(message_id = message.id, eligible = everything.len() + mentions.len(), "Web Push selection");
     pool.queue(conn, &payload, everything)?;
     pool.queue(conn, &payload, mentions)?;
     Ok(payload)

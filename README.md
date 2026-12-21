@@ -115,6 +115,12 @@ behavior changes and compatibility limits are listed below.
   failures and are deleted only on 404/410 or an invalid subscription P-256 key. Notification
   bodies are truncated with an ellipsis at 3 KB and titles at 256 bytes. `VAPID_SUBJECT` is configurable.
   Delivery timeouts are 10 seconds per connect/read and 30 seconds overall.
+  The bell checks that this browser's subscription belongs to the signed-in user before showing room
+  settings. This read-only check runs once per page load and again if the subscription changes.
+  If the device needs to reconnect, tap the bell. A failed save leaves the subscription available for a retry.
+  Debug logs show how many subscriptions were eligible and the provider's HTTP status for each
+  accepted push. A warning flags sends skipped during endpoint validation or name resolution.
+  Acceptance does not confirm display on the device.
 - **Cookies:** sessions are written only on change and deleted when empty; `last_room` only on
   change. `session_token` is re-signed on the hourly activity refresh, retaining its rolling
   20-year expiry. Other authenticated reads avoid the database writer.
