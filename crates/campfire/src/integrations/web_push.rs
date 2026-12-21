@@ -90,7 +90,7 @@ pub enum DeliveryError {
     /// The gem's other `ResponseError`s: 401/403 and 400 "UnauthorizedRegistration"
     /// (`Unauthorized`), 413, 429, 5xx, and any other non-2xx.
     #[error("{kind}: host: {host}, status: {status}")]
-    Response { kind: &'static str, host: String, status: u16 },
+    Response { kind: &'static str, host: String, status: u16, retry_after: Option<Duration> },
     /// `OpenSSL::PKey::EC::Point::Error`: the subscription's key isn't a P-256 point.
     #[error("{0}")]
     InvalidSubscriptionKey(String),
@@ -113,6 +113,25 @@ impl DeliveryError {
     /// subscription, and a 404 does (RFC 8030, section 7.3).
     pub fn invalidates_subscription(&self) -> bool {
         matches!(self, DeliveryError::SubscriptionGone { .. } | DeliveryError::InvalidSubscriptionKey(_))
+    }
+
+    /// Whether the same request may succeed later: the push service was busy or rate-limiting
+    /// (429, 5xx), or it couldn't be reached. Not TLS failures, which a retry would only repeat.
+    /// The Ruby pool gives up on all of these; a dropped push is a missed message.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            DeliveryError::Response { status, .. } => *status == 429 || (500..=599).contains(status),
+            DeliveryError::Http(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The push service's `Retry-After`, in seconds (RFC 8030, section 8.4).
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            DeliveryError::Response { retry_after, .. } => *retry_after,
+            _ => None,
+        }
     }
 
     /// The Ruby exception class, for the pool's log line.
@@ -179,12 +198,17 @@ async fn payload_send(
     let response = tokio::time::timeout(DELIVERY_DEADLINE, http::exchange(net, &endpoint, request, &TIMEOUTS))
         .await
         .map_err(|_| HttpError::ReadTimeout)??;
-    verify_response(response.status, &response.reason, &host)
+    let retry_after = response
+        .headers
+        .get(hyper::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+        .map(Duration::from_secs);
+    verify_response(response.status, &response.reason, &host, retry_after)
 }
 
 /// `WebPush::Request#verify_response`
-fn verify_response(status: u16, reason: &str, host: &str) -> Result<u16, DeliveryError> {
-    let error = |kind| Err(DeliveryError::Response { kind, host: host.to_string(), status });
+fn verify_response(status: u16, reason: &str, host: &str, retry_after: Option<Duration>) -> Result<u16, DeliveryError> {
+    let error = |kind| Err(DeliveryError::Response { kind, host: host.to_string(), status, retry_after });
     let gone = |kind| Err(DeliveryError::SubscriptionGone { kind, host: host.to_string(), status });
     match status {
         410 => gone("WebPush::ExpiredSubscription"),

@@ -2,6 +2,10 @@
 //! reference/config/initializers/web_push.rb: up to 50 deliveries at once and 10,000 waiting
 //! (more are dropped, like `Concurrent::RejectedExecutionError`, and logged), and one worker that
 //! destroys expired or unusable subscriptions in order.
+//!
+//! Unlike the Ruby pool, a delivery the push service turned away for now (429, 5xx) or that
+//! couldn't reach it is retried a few times, a few minutes at most, so a brief outage or rate
+//! limit doesn't lose the notification. A retry waits without holding a worker.
 
 use std::fmt::Display;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -19,6 +23,11 @@ const MAX_THREADS: usize = 50;
 const MAX_QUEUE: usize = 10_000;
 /// Deliveries running or waiting.
 const QUEUE_SLOTS: usize = MAX_THREADS + MAX_QUEUE;
+/// The waits before each retry of a transient failure. A `Retry-After` longer than the
+/// scheduled wait is honoured up to `MAX_RETRY_AFTER`; past that the notification is dropped,
+/// since a chat notification that late is no longer worth the push service's patience.
+const RETRY_DELAYS: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(120)];
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 
 type Handler = Box<dyn Fn(i64) -> Result<(), String> + Send>;
 
@@ -37,6 +46,9 @@ struct Inner {
     /// Deliveries dropped since the queue was last accepting them.
     dropped: AtomicUsize,
     shut_down: AtomicBool,
+    /// Wakes deliveries waiting to retry when the pool shuts down.
+    shutting_down: tokio::sync::watch::Sender<bool>,
+    retry_delays: Vec<Duration>,
     invalidations: Mutex<Option<mpsc::Sender<i64>>>,
     invalidator: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -77,6 +89,8 @@ impl Pool {
                 slots: Arc::new(Semaphore::new(QUEUE_SLOTS)),
                 dropped: AtomicUsize::new(0),
                 shut_down: AtomicBool::new(false),
+                shutting_down: tokio::sync::watch::Sender::new(false),
+                retry_delays: RETRY_DELAYS.to_vec(),
                 invalidations: Mutex::new(Some(sender)),
                 invalidator: Mutex::new(Some(invalidator)),
             }),
@@ -113,9 +127,7 @@ impl Pool {
         inner.runtime.spawn(async move {
             // Released when the delivery finishes, or when Tokio drops the task after a panic.
             let _slot = slot;
-            if let Ok(_running) = pool.running.acquire().await {
-                pool.deliver(&notification).await;
-            }
+            pool.deliver_with_retries(&notification).await;
         });
     }
 
@@ -124,6 +136,7 @@ impl Pool {
     pub async fn shutdown(&self) {
         let inner = &self.inner;
         inner.shut_down.store(true, Ordering::SeqCst);
+        inner.shutting_down.send_replace(true);
         // Every slot free means nothing is queued or running.
         let _ = tokio::time::timeout(Duration::from_secs(1), inner.slots.acquire_many(QUEUE_SLOTS as u32)).await;
         inner.invalidations.lock().unwrap().take();
@@ -137,6 +150,14 @@ impl Pool {
         &self.inner.vapid
     }
 
+    /// The same pool, retrying after `delays` instead of minutes.
+    #[cfg(test)]
+    pub fn with_retry_delays(net: Network, vapid: VapidConfig, delays: &[Duration]) -> Self {
+        let mut pool = Self::new(net, vapid, |_| -> Result<(), String> { Ok(()) });
+        Arc::get_mut(&mut pool.inner).expect("a new pool").retry_delays = delays.to_vec();
+        pool
+    }
+
     /// Queued or running deliveries.
     #[cfg(test)]
     pub fn pending(&self) -> usize {
@@ -145,16 +166,44 @@ impl Pool {
 }
 
 impl Inner {
-    async fn deliver(&self, notification: &Notification) {
-        match notification.deliver(&self.net, &self.vapid).await {
-            // A provider accepting a request is not a device receipt. Never log the
-            // notification itself: it contains message text and subscription keys.
-            Ok(Some(status)) => tracing::debug!(subscription_id = notification.subscription.id, status, "Web Push accepted by provider"),
-            Ok(None) => {
-                tracing::warn!(subscription_id = notification.subscription.id, "Web Push skipped: endpoint validation or DNS failed")
+    async fn deliver_with_retries(&self, notification: &Notification) {
+        let id = notification.subscription.id;
+        let mut retries = self.retry_delays.iter();
+        loop {
+            let Ok(running) = self.running.acquire().await else { return };
+            let result = notification.deliver(&self.net, &self.vapid).await;
+            drop(running);
+            let error = match result {
+                // A provider accepting a request is not a device receipt. Never log the
+                // notification itself: it contains message text and subscription keys.
+                Ok(Some(status)) => return tracing::debug!(subscription_id = id, status, "Web Push accepted by provider"),
+                Ok(None) => return tracing::warn!(subscription_id = id, "Web Push skipped: endpoint validation or DNS failed"),
+                Err(error) if error.invalidates_subscription() => return self.invalidate_subscription_later(id),
+                Err(error) => error,
+            };
+            let Some(delay) = retries.next().filter(|_| error.is_transient()).and_then(|delay| retry_delay(*delay, error.retry_after()))
+            else {
+                return tracing::error!("Error in WebPush::Pool.deliver: {} {}", error.class_name(), error);
+            };
+            tracing::warn!(
+                subscription_id = id,
+                delay_ms = delay.as_millis() as u64,
+                "Web Push retrying: {} {}",
+                error.class_name(),
+                error
+            );
+            if !self.wait_unless_shut_down(delay).await {
+                return tracing::warn!(subscription_id = id, "Web Push retry dropped: the pool shut down");
             }
-            Err(error) if error.invalidates_subscription() => self.invalidate_subscription_later(notification.subscription.id),
-            Err(error) => tracing::error!("Error in WebPush::Pool.deliver: {} {}", error.class_name(), error),
+        }
+    }
+
+    /// Whether `delay` passed before the pool shut down.
+    async fn wait_unless_shut_down(&self, delay: Duration) -> bool {
+        let mut shutting_down = self.shutting_down.subscribe();
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => !*self.shutting_down.borrow(),
+            _ = shutting_down.wait_for(|down| *down) => false,
         }
     }
 
@@ -162,5 +211,17 @@ impl Inner {
         if let Some(sender) = self.invalidations.lock().unwrap().as_ref() {
             let _ = sender.send(id);
         }
+    }
+}
+
+/// The wait before a retry: the scheduled one with up to a fifth more, so deliveries turned away
+/// together don't come back together, or the push service's `Retry-After` when that's longer.
+/// `None` when the push service asked for longer than a notification is worth.
+fn retry_delay(scheduled: Duration, retry_after: Option<Duration>) -> Option<Duration> {
+    let jittered = scheduled.mul_f64(1.0 + rand::random::<f64>() / 5.0);
+    match retry_after {
+        Some(asked) if asked > MAX_RETRY_AFTER => None,
+        Some(asked) => Some(jittered.max(asked)),
+        None => Some(jittered),
     }
 }

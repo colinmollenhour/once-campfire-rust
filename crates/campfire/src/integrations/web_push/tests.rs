@@ -65,8 +65,15 @@ struct PushService {
 }
 
 async fn push_service(status: u16, reason: &str) -> PushService {
+    push_service_with_headers(status, reason, &[]).await
+}
+
+async fn push_service_with_headers(status: u16, reason: &str, headers: &[(&str, &str)]) -> PushService {
     let mut route = Route::new("POST", "*", "", status);
     route.reason = reason.into();
+    for (name, value) in headers {
+        route = route.header(name, value);
+    }
     let routes = ["/fcm/send/abc", "/fcm/send/123", "/fcm/send/456", "/fcm/send/567", "/fcm/send/789"]
         .iter()
         .map(|path| Route { path: path.to_string(), ..route.clone() })
@@ -397,6 +404,90 @@ async fn the_pool_drops_deliveries_past_its_queue() {
     assert_eq!(pool.pending(), 10_050);
 }
 
+#[tokio::test]
+async fn only_a_busy_or_unreachable_push_service_is_worth_retrying() {
+    let receiver = Receiver::new();
+    let subscription = receiver.subscription(1, "https://fcm.googleapis.com/fcm/send/abc");
+    for (status, transient) in [(429, true), (500, true), (503, true), (410, false), (404, false), (403, false), (413, false), (400, false)]
+    {
+        let service = push_service(status, "Status").await;
+        let error = notification(subscription.clone()).deliver(&service.net, &vapid()).await.unwrap_err();
+        assert_eq!(error.is_transient(), transient, "{status}");
+    }
+
+    let limited = push_service_with_headers(429, "Too Many Requests", &[("Retry-After", "120")]).await;
+    let error = notification(subscription.clone()).deliver(&limited.net, &vapid()).await.unwrap_err();
+    assert_eq!(error.retry_after(), Some(Duration::from_secs(120)));
+
+    let unreachable = Network { dialer: Arc::new(RefusingDialer), ..limited.net.clone() };
+    let error = notification(subscription).deliver(&unreachable, &vapid()).await.unwrap_err();
+    assert!(error.is_transient(), "{error}");
+}
+
+/// Waits for every queued delivery to finish, retries included.
+async fn drained(pool: &Pool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pool.pending() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the pool drains");
+}
+
+#[tokio::test]
+async fn the_pool_retries_a_busy_push_service_a_few_times() {
+    let service = push_service(503, "Service Unavailable").await;
+    let pool = Pool::with_retry_delays(service.net.clone(), vapid(), &[Duration::from_millis(1); 3]);
+    pool.deliver_later(notification(Receiver::new().subscription(1, "https://fcm.googleapis.com/fcm/send/abc")));
+    drained(&pool).await;
+    assert_eq!(service.server.received().len(), 4);
+}
+
+#[tokio::test]
+async fn the_pool_honours_retry_after_up_to_a_point() {
+    let soon = push_service_with_headers(429, "Too Many Requests", &[("Retry-After", "0")]).await;
+    let pool = Pool::with_retry_delays(soon.net.clone(), vapid(), &[Duration::from_millis(1)]);
+    pool.deliver_later(notification(Receiver::new().subscription(1, "https://fcm.googleapis.com/fcm/send/abc")));
+    drained(&pool).await;
+    assert_eq!(soon.server.received().len(), 2);
+
+    let much_later = push_service_with_headers(429, "Too Many Requests", &[("Retry-After", "3600")]).await;
+    let pool = Pool::with_retry_delays(much_later.net.clone(), vapid(), &[Duration::from_millis(1)]);
+    pool.deliver_later(notification(Receiver::new().subscription(1, "https://fcm.googleapis.com/fcm/send/abc")));
+    drained(&pool).await;
+    assert_eq!(much_later.server.received().len(), 1);
+}
+
+#[tokio::test]
+async fn the_pool_does_not_retry_what_cannot_succeed() {
+    for status in [404, 410, 403, 413] {
+        let service = push_service(status, "Status").await;
+        let pool = Pool::with_retry_delays(service.net.clone(), vapid(), &[Duration::from_millis(1); 3]);
+        pool.deliver_later(notification(Receiver::new().subscription(1, "https://fcm.googleapis.com/fcm/send/abc")));
+        drained(&pool).await;
+        assert_eq!(service.server.received().len(), 1, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn shutting_down_ends_waits_for_a_retry() {
+    let service = push_service(503, "Service Unavailable").await;
+    let pool = Pool::with_retry_delays(service.net.clone(), vapid(), &[Duration::from_secs(3600)]);
+    pool.deliver_later(notification(Receiver::new().subscription(1, "https://fcm.googleapis.com/fcm/send/abc")));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while service.server.received().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let started = std::time::Instant::now();
+    pool.shutdown().await;
+    assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+    assert_eq!(pool.pending(), 0);
+}
+
 /// A delivery that panics still gives its place in the queue back, so panics can't fill it up.
 #[tokio::test]
 async fn a_panicking_delivery_frees_its_slot() {
@@ -413,5 +504,13 @@ struct PanickingResolver;
 impl crate::integrations::net::Resolver for PanickingResolver {
     fn lookup<'a>(&'a self, host: &'a str) -> crate::integrations::net::BoxFuture<'a, std::io::Result<Vec<std::net::IpAddr>>> {
         panic!("resolving {host} panicked");
+    }
+}
+
+struct RefusingDialer;
+
+impl crate::integrations::net::Dialer for RefusingDialer {
+    fn connect(&self, _addr: std::net::SocketAddr) -> crate::integrations::net::BoxFuture<'_, std::io::Result<tokio::net::TcpStream>> {
+        Box::pin(async { Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)) })
     }
 }

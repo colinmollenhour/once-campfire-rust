@@ -121,6 +121,14 @@ behavior changes and compatibility limits are listed below.
   Debug logs show how many subscriptions were eligible and the provider's HTTP status for each
   accepted push. A warning flags sends skipped during endpoint validation or name resolution.
   Acceptance does not confirm display on the device.
+  A push the service turns away for now (429, 5xx) or can't reach is retried after about 5, 30 and
+  120 seconds, honouring a `Retry-After` up to 5 minutes; Rails drops it. The service worker shows a
+  notification for every push, even one it can't read, since Chrome throttles origins whose pushes
+  show nothing. It saves a rotated endpoint on `pushsubscriptionchange`, takes over at once (it has
+  no caches), and a tapped notification reuses an open window. The bell repeats its check whenever
+  the page becomes visible, and saves on its own a subscription the push service rotated or the
+  browser dropped since the server last confirmed it here. An endpoint the server let go still
+  waits for a tap, which then subscribes afresh. Signing out stops all of this until the next tap.
 - **Sessions:** a session starts, and is accepted on requests, uploads and Cable connections,
   only while its user is active.
 - **Cookies:** sessions are written only on change and deleted when empty; `last_room` only on

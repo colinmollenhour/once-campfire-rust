@@ -7,6 +7,9 @@ import { getCookie, setCookie } from "lib/cookie"
 // Turbo keeps the module alive between room visits. Share one pending or
 // successful check, scoped to this account and this exact browser subscription.
 let confirmation
+// An endpoint the server said it doesn't have. Subscribing again must replace
+// it: the push service may already have told the server it's gone.
+let staleEndpoint
 
 export default class extends Controller {
   static values = { subscriptionsUrl: String }
@@ -14,20 +17,41 @@ export default class extends Controller {
   static classes = [ "attention" ]
 
   #busy = false
+  #isReady = false
 
-  async connect() {
+  connect() {
     if (pageIsTurboPreview()) return
 
     if (this.hasBellTarget) this.#pulseBellButton()
+    document.addEventListener("visibilitychange", this.#checkWhenVisible)
+    this.#check()
+  }
+
+  disconnect() {
+    document.removeEventListener("visibilitychange", this.#checkWhenVisible)
+  }
+
+  // An installed app is often resumed rather than reloaded, and the push
+  // service may have rotated its endpoint while it was in the background.
+  #checkWhenVisible = () => {
+    if (document.visibilityState === "visible" && !this.#busy) this.#check()
+  }
+
+  async #check() {
     if (!this.#allowed || Notification.permission !== "granted") return this.#showBellAlert()
 
     try {
       const registration = await this.#serviceWorkerRegistration
       const subscription = await registration?.pushManager?.getSubscription()
-      if (!subscription) return this.#showBellAlert()
+      if (!subscription) {
+        // Permission still stands, but the browser dropped the subscription the
+        // server had confirmed for this account here: replace it.
+        if (this.#confirmedEndpoint) return await this.#resync(() => this.#subscribe())
+        return this.#showBellAlert()
+      }
       if (!this.#usesCurrentKey(subscription)) return this.#retry()
 
-      const account = document.querySelector('meta[name="current-user-id"]')?.content
+      const account = this.#account
       const body = this.#extractJsonPayloadAsString(subscription)
       if (confirmation?.account !== account || confirmation?.body !== body) {
         const check = { account, body, result: this.#verify(body) }
@@ -39,19 +63,46 @@ export default class extends Controller {
       const check = confirmation
       const confirmed = await check.result
       if (this.#busy || !this.element.isConnected) return
-      if (confirmed && confirmation === check) this.#ready()
-      else if (!confirmed && !confirmation) this.#retry()
+      if (confirmed && confirmation === check) {
+        this.#confirmedEndpoint = subscription.endpoint
+        this.#ready()
+      } else if (confirmed === null && !confirmation) {
+        this.#retry()
+      } else if (confirmed === false && !confirmation) {
+        // A different endpoint from the one the server confirmed means the push
+        // service rotated it. The same one means the server let it go (the user
+        // removed this device, or it expired), and only a tap brings it back.
+        const saved = this.#confirmedEndpoint
+        if (saved && saved !== subscription.endpoint) return await this.#resync(() => subscription)
+        staleEndpoint = subscription.endpoint
+        this.#retry()
+      }
     } catch {
       this.#retry()
     }
   }
 
+  async #resync(subscriptionFor) {
+    if (this.#busy) return
+    this.#busy = true
+    try {
+      if (await this.#save(await subscriptionFor())) this.#ready()
+      else this.#retry()
+    } catch {
+      this.#retry()
+    } finally {
+      this.#busy = false
+    }
+  }
+
+  // Whether the server has this subscription, or null when it couldn't say.
   async #verify(body) {
     try {
       const response = await post(this.subscriptionsUrlValue + "?verify=1", { body, responseKind: "json" })
-      return response.ok && !response.redirected && (await response.json).registered === true
+      if (!response.ok || response.redirected) return null
+      return (await response.json).registered === true
     } catch {
-      return false
+      return null
     }
   }
 
@@ -64,32 +115,63 @@ export default class extends Controller {
         return this.#revealNotAllowedNotice()
       }
 
-      let registration = await this.#serviceWorkerRegistration
-      if (!registration) {
-        await this.#registerServiceWorker()
-        registration = await navigator.serviceWorker.ready
-      }
-      const manager = registration.pushManager
-      const key = this.#vapidPublicKey
-      if (!key.length) return this.#retry()
-      const existing = await manager.getSubscription()
-      // Changing application server keys requires a new subscription. Only do
-      // this on a deliberate click, never for an HTTP or network failure.
-      if (existing && !this.#usesCurrentKey(existing)) await existing.unsubscribe()
-      const subscription = await manager.subscribe({ userVisibleOnly: true, applicationServerKey: key })
-      const body = this.#extractJsonPayloadAsString(subscription)
-      const response = await post(this.subscriptionsUrlValue, { body, responseKind: "turbo-stream" })
-      if (!response.ok || response.redirected) return this.#retry()
-
-      const account = document.querySelector('meta[name="current-user-id"]')?.content
-      confirmation = { account, body, result: Promise.resolve(true) }
-      this.#ready()
+      if (await this.#save(await this.#subscribe())) this.#ready()
+      else this.#retry()
     } catch {
       this.#retry()
     } finally {
       this.#busy = false
       if (this.hasBellTarget) this.#endFirstRun()
     }
+  }
+
+  async #subscribe() {
+    let registration = await this.#serviceWorkerRegistration
+    if (!registration) {
+      await this.#registerServiceWorker()
+      registration = await navigator.serviceWorker.ready
+    }
+    const manager = registration.pushManager
+    const key = this.#vapidPublicKey
+    if (!key.length) return null
+    const existing = await manager.getSubscription()
+    // Changing application server keys requires a new subscription, and so
+    // does an endpoint the server let go. Only replace one on a tap or after
+    // the browser lost it, never for an HTTP or network failure.
+    if (existing && (!this.#usesCurrentKey(existing) || existing.endpoint === staleEndpoint)) await existing.unsubscribe()
+    return manager.subscribe({ userVisibleOnly: true, applicationServerKey: key })
+  }
+
+  async #save(subscription) {
+    if (!subscription) return false
+    const body = this.#extractJsonPayloadAsString(subscription)
+    const response = await post(this.subscriptionsUrlValue, { body, responseKind: "turbo-stream" })
+    if (!response.ok || response.redirected) return false
+
+    confirmation = { account: this.#account, body, result: Promise.resolve(true) }
+    this.#confirmedEndpoint = subscription.endpoint
+    if (staleEndpoint === subscription.endpoint) staleEndpoint = undefined
+    return true
+  }
+
+  get #account() {
+    return document.querySelector('meta[name="current-user-id"]')?.content
+  }
+
+  // The endpoint the server last confirmed for this account in this browser.
+  // Signing out clears it (sessions_controller.js), so nothing comes back on its own.
+  get #confirmedEndpoint() {
+    try {
+      return localStorage.getItem(confirmedEndpointKey(this.#account))
+    } catch {
+      return null
+    }
+  }
+
+  set #confirmedEndpoint(endpoint) {
+    try {
+      localStorage.setItem(confirmedEndpointKey(this.#account), endpoint)
+    } catch {}
   }
 
   #usesCurrentKey(subscription) {
@@ -102,12 +184,15 @@ export default class extends Controller {
   }
 
   #ready() {
+    if (this.#isReady) return
+    this.#isReady = true
     onNextEventLoopTick(() => {
       if (this.element.isConnected) this.dispatch("ready")
     })
   }
 
   #retry() {
+    this.#isReady = false
     if (!this.hasBellTarget) return
     this.#showBellAlert()
     this.bellTarget.title = "Reconnect notifications on this device"
@@ -203,4 +288,8 @@ export default class extends Controller {
   get #isPWA() {
     return window.matchMedia("(display-mode: standalone)").matches
   }
+}
+
+export function confirmedEndpointKey(account) {
+  return `push-subscription-confirmed:${account}`
 }
