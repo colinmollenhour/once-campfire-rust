@@ -142,12 +142,11 @@ function bellModule(browser) {
     .replace("const HOLD_LIMIT = 20_000", "const HOLD_LIMIT = 50")
   const factory = new Function(
     "Controller", "post", "pageIsTurboPreview", "onNextEventLoopTick", "getCookie", "setCookie",
-    "window", "document", "navigator", "localStorage", "Notification", "performance",
+    "window", "document", "navigator", "localStorage", "Notification",
     `${source}\nreturn { NotificationsController, forgetConfirmedEndpoint, exclusively, rememberedEndpoint, markSignedOut }`)
   return factory(
     browser.Controller, browser.post, () => false, (callback) => queueMicrotask(callback), () => true, () => {},
-    browser.window, browser.document, browser.navigator, browser.localStorage, browser.Notification,
-    { timeOrigin: Date.now() }) // this page's load
+    browser.window, browser.document, browser.navigator, browser.localStorage, browser.Notification)
 }
 
 // sessions_controller.js, using the bell module's exports as its import.
@@ -219,8 +218,14 @@ function browser({ account = "1", permission = "granted", current = null, server
     return { isBell: true, title: "", images, classList: { add() {}, remove() {} }, setAttribute() {},
       querySelectorAll: () => images, cloneNode: () => makeBell() }
   }
-  const frame = { children: [ makeBell() ], attributes: new Set([ "src", "complete" ]),
-    removeAttribute(name) { this.attributes.delete(name) }, replaceChildren(child) { this.children = [ child ] } }
+  let frame = {
+    children: [ makeBell() ], attributes: new Set(),
+    hasAttribute(name) { return this.attributes.has(name) },
+    removeAttribute(name) { this.attributes.delete(name) },
+    cloneNode() { return { ...this, attributes: new Set(this.attributes), children: [] } },
+    replaceChildren(child) { this.children = [ child ] },
+    replaceWith(other) { frame = other },
+  }
   const element = { isConnected: true, querySelector: (selector) => (selector === "turbo-frame" ? frame : null) }
 
   class Controller {
@@ -235,7 +240,11 @@ function browser({ account = "1", permission = "granted", current = null, server
     get notAllowedNoticeTarget() { return { showModal() { events.push("not allowed") } } }
     dispatch(name) {
       events.push(name)
-      if (name === "ready") frame.children = [ { isBell: false } ] // the involvement frame loads
+      if (name === "ready") {
+        frame.attributes.add("src")
+        frame.attributes.add("complete")
+        frame.children = [ { isBell: false } ]
+      }
     }
   }
 
@@ -246,6 +255,7 @@ function browser({ account = "1", permission = "granted", current = null, server
     if (server.offline) throw new TypeError("Failed to fetch")
     const endpoint = json.push_subscription.endpoint
     if (url.endsWith("?verify=1")) return reply(200, { registered: (server.endpoints ?? []).includes(endpoint) })
+    if (endpoint === server.otherAccountEndpoint) return reply(409)
     if (json.replacing && !(server.endpoints ?? []).includes(json.replacing)) return reply(409)
     server.endpoints = [ ...(server.endpoints ?? []).filter((e) => e !== json.replacing), endpoint ]
     return reply(200)
@@ -253,7 +263,7 @@ function browser({ account = "1", permission = "granted", current = null, server
 
   const Notification = { permission }
   return {
-    Controller, post, document, frame, events, requests, storage, listeners, Notification,
+    Controller, post, document, get frame() { return frame }, events, requests, storage, listeners, Notification,
     window: { Notification, location: { origin: "https://campfire.example" }, matchMedia: () => ({ matches: false }), atob: (s) => Buffer.from(s, "base64").toString("binary") },
     navigator: { serviceWorker: { getRegistration: async () => registration, ready: registrationOptions.ready ?? Promise.resolve(registration), register: async () => registration } },
     localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
@@ -336,6 +346,69 @@ test("a check that fails changes nothing", async () => {
   assert.equal(page.frame.children[0].images[1].hidden, false)
   await bell.attemptToSubscribe()
   assert.equal(page.subscription.endpoint, "https://push.example/a", "a network failure doesn't throw the subscription away")
+})
+
+test("a plain save refused for another account's endpoint reconnects with a fresh subscription on the next tap", async () => {
+  const endpoint = "https://push.example/other"
+  const server = { offline: true, otherAccountEndpoint: endpoint }
+  const page = browser({ current: endpoint, server })
+  const { bell } = await connectBell(page) // verification couldn't tell whose endpoint it was
+  server.offline = false
+  await bell.attemptToSubscribe()
+  assert.equal(saves(page)[0].replacing, undefined)
+  assert.equal(saves(page)[0].push_subscription.endpoint, endpoint)
+  assert.equal(page.storage.has(KEY), false)
+  assert.deepEqual(page.events, [])
+
+  await bell.attemptToSubscribe()
+  await settle()
+  assert.notEqual(page.subscription.endpoint, endpoint)
+  assert.deepEqual(server.endpoints, [ page.subscription.endpoint ])
+  assert.deepEqual(page.events, [ "ready" ])
+})
+
+test("a stalled check is aborted and a later visit verifies again", async (t) => {
+  const page = browser({ current: "https://push.example/a", server: { endpoints: [ "https://push.example/a" ] } })
+  let stuck
+  const post = page.post
+  page.post = (url, options) => {
+    if (stuck) return post(url, options)
+    stuck = options.signal
+    return new Promise((_, reject) => stuck.addEventListener("abort", () => reject(stuck.reason)))
+  }
+  const { NotificationsController } = bellModule(page)
+  t.mock.timers.enable({ apis: [ "setTimeout" ] })
+  new NotificationsController().connect()
+  await new Promise(setImmediate)
+  t.mock.timers.tick(10_000)
+  await new Promise(setImmediate)
+  assert.ok(stuck.aborted)
+  assert.equal(page.frame.children[0].title, "Reconnect notifications on this device")
+  new NotificationsController().connect()
+  await new Promise(setImmediate)
+  assert.deepEqual(page.events, [ "ready" ])
+})
+
+test("late room settings can't replace a reconnect bell", async () => {
+  const server = { endpoints: [ "https://push.example/a" ] }
+  const page = browser({ current: "https://push.example/a", server })
+  const { NotificationsController } = bellModule(page)
+  const bell = new NotificationsController()
+  let loading
+  bell.dispatch = () => {
+    loading = page.frame
+    loading.attributes.add("src") // still showing the original bell
+    loading.attributes.add("busy")
+    loading.attributes.add("aria-busy")
+  }
+  bell.connect()
+  await settle()
+  server.endpoints = []
+  page.listeners.visibilitychange()
+  await settle()
+  loading.replaceChildren({ isBell: false })
+  assert.equal(page.frame.children[0].title, "Reconnect notifications on this device")
+  assert.deepEqual([ ...page.frame.attributes ], [])
 })
 
 test("coming back to the page asks the server again, and brings the bell back if push broke", async () => {
@@ -677,6 +750,25 @@ test("a stuck clean-up doesn't stop the sign-out", async () => {
   assert.equal(endpointField.value, "https://push.example/a")
 })
 
+for (const stage of [ "getRegistration", "getSubscription" ])
+test(`a late ${stage} after sign-out can't unsubscribe the next session`, async () => {
+  const page = browser({ current: "https://push.example/old" })
+  page.storage.set(KEY, page.subscription.endpoint)
+  const worker = page.navigator.serviceWorker
+  const registration = await worker.getRegistration()
+  let resume
+  const stuck = new Promise((resolve) => { resume = resolve })
+  if (stage === "getRegistration") worker.getRegistration = () => stuck
+  else registration.pushManager.getSubscription = () => stuck
+  const { endpointField, done } = signOut(page, bellModule(page))
+  await done
+  page.setSubscription("https://push.example/new")
+  resume(stage === "getRegistration" ? registration : page.subscription)
+  await settle()
+  assert.equal(page.subscription?.endpoint, "https://push.example/new")
+  assert.equal(endpointField.value, "https://push.example/old")
+})
+
 test("a save is called off with its lease where AbortSignal.any is missing", async () => {
   const any = AbortSignal.any
   AbortSignal.any = undefined
@@ -702,6 +794,7 @@ test("a tab from before a sign-out can tap again once the sign-out is over", asy
   const page = browser({ current: null, server: { endpoints: [] } })
   const bell = bellModule(page) // loaded before
   await signOut(page, bell).done // in another tab, then signed back in
+  assert.match(page.document.cookie, /^campfire_push_paused=1;/)
   const tab = new bell.NotificationsController()
   tab.connect()
   await settle()
@@ -709,6 +802,7 @@ test("a tab from before a sign-out can tap again once the sign-out is over", asy
   await settle()
   assert.equal(saves(page).length, 1)
   assert.deepEqual(page.events, [ "ready" ])
+  assert.match(page.document.cookie, /^campfire_push_paused=; Max-Age=0;/)
 })
 
 test("a sign-out that fails can be tried again, with the same endpoint", async () => {
@@ -739,6 +833,10 @@ test("a sign-out the server is slow to answer keeps other tabs' taps waiting", a
   await tapped
   assert.deepEqual(saves(page), [], "the tap saved nothing for the ending session")
   assert.match(page.storage.get("push-subscription-signed-out:1"), /^pending:/)
+  assert.match(page.document.cookie, /^campfire_push_paused=1; Path=\/users\/me\/push_subscriptions;/)
+  const { bell: reloaded } = await connectBell(page)
+  await reloaded.attemptToSubscribe()
+  assert.deepEqual(saves(page), [], "a tab loaded during sign-out must wait too")
 })
 
 for (const abortEndsFirst of [ false, true ])
